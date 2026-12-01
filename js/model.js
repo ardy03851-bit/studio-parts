@@ -1,4 +1,4 @@
-// Data model + solid modelling (CSG) for the part builder.
+// Data model + solid modelling (CSG) + geometric helpers for Studio Parts.
 import * as THREE from 'three';
 import { Brush, Evaluator, ADDITION, SUBTRACTION, INTERSECTION } from 'three-bvh-csg';
 
@@ -27,7 +27,8 @@ export function newPart(shape, pos) {
   return {
     id: uid(), type: 'part', shape, name: shape === 'CornerWedge' ? 'CornerWedge' : shape === 'Block' ? 'Part' : shape,
     pos: pos ? pos.slice() : [0, 0, 0], q: [0, 0, 0, 1], size: SHAPES[shape].size.slice(),
-    color: '#a3a2a5', material: 'Plastic', transparency: 0, anchored: true, canCollide: true, negated: false,
+    color: '#a3a2a5', material: 'Plastic', transparency: 0, anchored: true, canCollide: true,
+    negated: false, locked: false, hidden: false,
   };
 }
 
@@ -129,7 +130,10 @@ export function unionGeo(n) {
 
 // local-space bounding box of a node
 export function localBox(n) {
-  if (n.type === 'part') { const h = n.size.map(v => v / 2); return new THREE.Box3(new THREE.Vector3(-h[0], -h[1], -h[2]), new THREE.Vector3(h[0], h[1], h[2])); }
+  if (n.type === 'part') {
+    const h = n.size.map(v => v / 2);
+    return new THREE.Box3(new THREE.Vector3(-h[0], -h[1], -h[2]), new THREE.Vector3(h[0], h[1], h[2]));
+  }
   return unionGeo(n).boundingBox.clone();
 }
 
@@ -139,6 +143,77 @@ export function worldBox(n, parentMatrix) {
   for (const x of [b.min.x, b.max.x]) for (const y of [b.min.y, b.max.y]) for (const z of [b.min.z, b.max.z])
     out.expandByPoint(new THREE.Vector3(x, y, z).applyMatrix4(m));
   return out;
+}
+
+export function selectionWorldBox(nodes) {
+  const out = new THREE.Box3();
+  for (const n of nodes) out.union(worldBox(n));
+  return out;
+}
+
+// Oriented bounding box in world space
+export function worldOBB(n) {
+  const b = localBox(n);
+  const lc = b.getCenter(new THREE.Vector3());
+  const half = b.getSize(new THREE.Vector3()).multiplyScalar(0.5);
+  const q = new THREE.Quaternion().fromArray(n.q);
+  const center = lc.clone().applyQuaternion(q).add(new THREE.Vector3().fromArray(n.pos));
+  const axes = [
+    new THREE.Vector3(1, 0, 0).applyQuaternion(q),
+    new THREE.Vector3(0, 1, 0).applyQuaternion(q),
+    new THREE.Vector3(0, 0, 1).applyQuaternion(q),
+  ];
+  return { center, half, axes, q };
+}
+
+// Exact support interval [min, max] of a node's geometry projected onto a unit world direction `dir`.
+// Works accurately for Blocks, Spheres, Cylinders, Wedges, CornerWedges, and Unions at any rotation.
+export function projectNodeAlongDir(n, dir) {
+  const d = dir.clone().normalize();
+  const pos = new THREE.Vector3().fromArray(n.pos);
+  const q = new THREE.Quaternion().fromArray(n.q);
+  const invQ = q.clone().invert();
+  const localDir = d.clone().applyQuaternion(invQ);
+  const originProj = pos.dot(d);
+
+  if (n.type === 'part') {
+    const [sx, sy, sz] = n.size;
+    if (n.shape === 'Block') {
+      const ext = Math.abs(localDir.x) * sx * 0.5 + Math.abs(localDir.y) * sy * 0.5 + Math.abs(localDir.z) * sz * 0.5;
+      return { min: originProj - ext, max: originProj + ext };
+    }
+    if (n.shape === 'Sphere') {
+      const ext = Math.hypot(localDir.x * sx * 0.5, localDir.y * sy * 0.5, localDir.z * sz * 0.5);
+      return { min: originProj - ext, max: originProj + ext };
+    }
+    if (n.shape === 'Cylinder') {
+      // Cylinder axis is local X
+      const ext = Math.abs(localDir.x) * sx * 0.5 + Math.hypot(localDir.y * sy * 0.5, localDir.z * sz * 0.5);
+      return { min: originProj - ext, max: originProj + ext };
+    }
+    // Wedge / CornerWedge: exact over unit vertices scaled by size
+    const g = unitGeo(n.shape);
+    const pa = g.attributes.position;
+    let mn = Infinity, mx = -Infinity;
+    for (let i = 0; i < pa.count; i++) {
+      const p = pa.getX(i) * sx * localDir.x + pa.getY(i) * sy * localDir.y + pa.getZ(i) * sz * localDir.z;
+      if (p < mn) mn = p;
+      if (p > mx) mx = p;
+    }
+    return { min: originProj + mn, max: originProj + mx };
+  }
+
+  // Union: exact over union geometry vertices
+  const g = unionGeo(n);
+  const pa = g.attributes.position;
+  if (!pa || pa.count === 0) return { min: originProj, max: originProj };
+  let mn = Infinity, mx = -Infinity;
+  for (let i = 0; i < pa.count; i++) {
+    const p = pa.getX(i) * localDir.x + pa.getY(i) * localDir.y + pa.getZ(i) * localDir.z;
+    if (p < mn) mn = p;
+    if (p > mx) mx = p;
+  }
+  return { min: originProj + mn, max: originProj + mx };
 }
 
 // ---------- operations ----------
@@ -168,7 +243,7 @@ export function makeUnion(nodes, op) {
     id: uid(), type: 'union', op, name: op === 'intersect' ? 'Intersection' : 'Union',
     pos: [round(center.x), round(center.y), round(center.z)], q: first.q.slice(),
     children, color: first.color, material: first.material, transparency: first.transparency,
-    anchored: first.anchored, canCollide: first.canCollide, negated: false,
+    anchored: first.anchored, canCollide: first.canCollide, negated: false, locked: false, hidden: false,
   };
 }
 
@@ -178,6 +253,8 @@ export function separate(u) {
     const n = cloneNode(c, true);
     Object.assign(n, decompose(pm.clone().multiply(nodeMatrix(c))));
     if (!n.name) n.name = n.type === 'union' ? 'Union' : n.shape;
+    if (n.locked === undefined) n.locked = false;
+    if (n.hidden === undefined) n.hidden = false;
     return n;
   });
 }
@@ -191,6 +268,8 @@ export function parseProject(text) {
   if (!d || d.format !== 'studio-parts' || !Array.isArray(d.nodes)) throw new Error('Not a project file');
   const fix = n => {
     if (!Array.isArray(n.pos) || !Array.isArray(n.q)) throw new Error('Bad node');
+    if (n.locked === undefined) n.locked = false;
+    if (n.hidden === undefined) n.hidden = false;
     if (n.type === 'union') { if (!Array.isArray(n.children)) throw new Error('Bad union'); n.children.forEach(fix); }
     else if (!SHAPES[n.shape] || !Array.isArray(n.size)) throw new Error('Bad part');
     return n;

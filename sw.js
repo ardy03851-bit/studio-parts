@@ -1,5 +1,5 @@
-const CACHE = 'studio-parts-v1';
-const ASSETS = ['./', 'index.html', 'css/style.css', 'js/main.js', 'js/model.js', 'js/export.js', 'js/gizmo.js',
+const CACHE = 'studio-parts-v2';
+const ASSETS = ['./', 'index.html', 'css/style.css', 'js/main.js', 'js/model.js', 'js/export.js', 'js/gizmo.js', 'js/snap.js', 'js/viewcube.js',
   'vendor/three.module.js', 'vendor/three.core.js', 'vendor/three-mesh-bvh.module.js', 'vendor/three-bvh-csg.module.js',
   'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-180.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting())); });

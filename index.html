@@ -7,7 +7,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Studio Parts">
-<meta name="theme-color" content="#1b1c1f">
+<meta name="theme-color" content="#191a1d">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icons/icon-180.png">
 <link rel="icon" href="icons/icon-192.png">
@@ -23,16 +23,19 @@
 </head>
 <body>
 <div id="app">
+  <div id="topbar" role="navigation"></div>
   <header id="ribbon" role="toolbar"></header>
   <div id="body">
     <main id="stage">
       <canvas id="view"></canvas>
+      <div id="viewcube"></div>
       <div id="hud" hidden></div>
       <div id="rail"></div>
       <div id="dock" hidden></div>
       <div id="toast" hidden></div>
     </main>
     <aside id="side">
+      <div id="side-tabs"></div>
       <section id="explorer"></section>
       <section id="props"></section>
     </aside>

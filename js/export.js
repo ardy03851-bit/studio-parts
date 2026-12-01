@@ -30,7 +30,7 @@ function emit(n, parent, depth) {
     e[1], e[5], e[9],
     e[2], e[6], e[10]].map(num).join(',');
   const pad = '\t'.repeat(depth);
-  const common = `n=${luaStr(n.name || (n.type === 'union' ? 'Union' : n.shape))},c={${cf}},col={${rgb(n.color).join(',')}},m=${luaStr(n.material || 'Plastic')},t=${num(n.transparency || 0)},a=${n.anchored !== false},q=${n.canCollide !== false},x=${!!n.negated}`;
+  const common = `n=${luaStr(n.name || (n.type === 'union' ? 'Union' : n.shape))},c={${cf}},col={${rgb(n.color).join(',')}},m=${luaStr(n.material || 'Plastic')},t=${num(n.transparency || 0)},a=${n.anchored !== false},q=${n.canCollide !== false},l=${!!n.locked},x=${!!n.negated}`;
   if (n.type === 'part') {
     return `${pad}{k="P",s=${luaStr(n.shape)},z={${n.size.map(num).join(',')}},${common}}`;
   }
@@ -72,6 +72,7 @@ local function style(p, d)
 	p.Transparency = d.t
 	p.Anchored = d.a
 	p.CanCollide = d.q
+	if d.l then p.Locked = true end
 end
 
 local function makePart(d)

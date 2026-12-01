@@ -1,23 +1,34 @@
 # Studio Parts
 
-A minimal, iPad-first solid modelling tool for building simple Roblox models from parts.
+An iPad-first Roblox Studio-inspired 3D part builder with Smart Connecting, custom touch gizmos, solid modelling (CSG), and one-tap Roblox Studio export.
 
-- Parts: Block, Sphere, Cylinder, Wedge, Corner Wedge
-- Solid modelling: Union, Intersect, Separate, Negate (negated parts are cut from a union)
-- Move, Scale and Rotate gizmos with configurable snap steps, a Fine mode, drag sensitivity and nudge buttons
-- Export: copies a Roblox Studio command bar script that rebuilds the model in Workspace (unions use `UnionAsync`, `SubtractAsync`, `IntersectAsync`)
-- Save / open projects as `.studioparts.json` files; the current project also auto-saves in the browser
+- **Parts**: Block, Sphere, Cylinder, Wedge, Corner Wedge (with smart stack-on-selected insert)
+- **Roblox Studio-style Tabbed UI**: `Home`, `Model`, and `View` ribbons, interactive 3D **ViewCube**, studs baseplate, split/tabbed **Explorer + Properties** with search, color dots, lock, and visibility toggles
+- **iPad-First Custom Gizmos & Controls**:
+  - Bidirectional 6-way Studio Move arrows (pushed outside part bounds), planar move squares, and center free-move orb
+  - Edge-on-safe hybrid Rotate rings with live angle arc & 15° ticks
+  - 6-face Scale handles with **Symmetric (Sym)** and **Proportional (Prop)** scaling
+  - Configurable **Left/Right-Handed** thumb rail, touch target padding, UI density, and precision Fine mode
+  - Touch gestures: **2-finger tap = Undo**, **3-finger tap = Redo**, **double-tap part = Focus**, **long-press = Quick Context Menu**
+- **Smart Piece-to-Piece Connecting** (with full Settings):
+  - **Magnetic Face-to-Face Flush Snap** & **Edge/Center Alignment Guides** with glowing 3D visual guides
+  - **Scale-to-Flush Snap** (stretch parts cleanly flush against neighbors or match their height/width)
+  - **Prevent Overlap (Collisions)** toggle (automatically allows negated CSG cutters through)
+  - **2-Tap Precision Connect Tool**: tap source face → tap destination face to snap 100% flush with optional rotation matching & clean 90° alignment
+  - **Drop to Surface**, **Align / Flush Stack / Distribute**, **Mirror / Symmetry**, and **Smart Linear & Radial Array**
+- **Solid Modelling (CSG)**: Union, Intersect, Separate, Negate
+- **Roblox Export**: Copies a Roblox Studio command bar script that rebuilds the model in Workspace (including `UnionAsync`, `SubtractAsync`, `IntersectAsync`, and `Locked`)
 
 No build step. Serve the folder over HTTPS (for example GitHub Pages) and use "Add to Home Screen" on iPad for a full-screen app.
 
 ## Controls
 
-- One finger on empty space: orbit. Two fingers: pan and pinch-zoom.
-- Tap a part to select. Use the multi-select button on the left rail to pick several.
-- Drag a gizmo handle to transform. Rotation and movement snap to the step set in the bottom dock.
-- Fine button (left rail) slows drags down. Settings holds sensitivity, handle size and camera speeds.
-- Mouse: right-drag orbit, Alt-drag pan, wheel zoom. Shortcuts: 1-4 tools, Ctrl+Z / Ctrl+Y, Ctrl+D, Delete, F focus.
+- **One finger on empty space**: orbit. **Two fingers**: pan and pinch-zoom.
+- **Two-finger quick tap**: Undo. **Three-finger quick tap**: Redo.
+- **Double-tap a part**: smooth camera focus. **Long-press**: Quick Context Menu.
+- **ViewCube**: tap any face (`TOP`, `FRONT`, `RIGHT`, etc.) to snap camera, or drag the cube to orbit.
+- **Mouse / Keyboard**: right-drag orbit, Alt-drag pan, wheel zoom. Shortcuts: `1–4` tools, `5`/`C` Connect, `S` Smart Snap, `G` Drop to Surface, `L` Local/World, `F` Focus, `Ctrl+Z`/`Ctrl+Y`, `Ctrl+D`, `Delete`.
 
-## Using the export
+## Using the Export
 
-Press Export, open Roblox Studio, show View > Command Bar, paste and press Enter. The model appears in Workspace at the same coordinates as in the editor.
+Press **Export**, open Roblox Studio, show **View > Command Bar**, paste and press Enter. The model appears in Workspace at the exact same coordinates and orientation as in the editor.

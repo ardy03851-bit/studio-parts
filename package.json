@@ -3,7 +3,8 @@
   "version": "1.0.0",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "python3 -m http.server ${PORT:-8080} --bind 0.0.0.0",
+    "test": "node scripts/prepare-test.mjs && node test/smoke.mjs"
   },
   "keywords": [],
   "author": "",

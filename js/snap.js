@@ -9,6 +9,19 @@ const AXN = ['X', 'Y', 'Z'];
 const clean = a => a.map(v => Math.round(v * 1e6) / 1e6);
 const snapGrid = (v, step) => (step > 0 ? Math.round(v / step) * step : v);
 
+// World-space bounding box cache. Snap queries run on every pointer-move while dragging,
+// but static (non-moving) target boxes only change when the document is committed.
+// main.js calls invalidateBoxCache() from syncScene(), which every mutation path funnels through.
+const boxCache = new Map();
+export function invalidateBoxCache() { boxCache.clear(); }
+function wBox(n) {
+  let c = boxCache.get(n.id);
+  if (c && c.n === n) return c.b;
+  const b = worldBox(n);
+  boxCache.set(n.id, { n, b });
+  return b;
+}
+
 function worldAxisIndex(v) {
   if (Math.abs(v.x) > 0.998) return 0;
   if (Math.abs(v.y) > 0.998) return 1;
@@ -45,7 +58,7 @@ function getTargets(allNodes, movingIds) {
   const out = [];
   for (const n of allNodes) {
     if (idSet.has(n.id) || n.hidden) continue;
-    out.push({ node: n, box: worldBox(n) });
+    out.push({ node: n, box: wBox(n) });
   }
   return out;
 }

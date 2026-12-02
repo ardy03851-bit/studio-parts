@@ -105,9 +105,19 @@ function childGeometry(c) {
 }
 
 export function unionGeo(n) {
+  // Per-node cache: union children are immutable after creation (makeUnion builds them once,
+  // separate/mirror deep-clone), so keying on the children array identity is safe. This is a
+  // non-enumerable field, so it never leaks into serialize()/cloneNode() JSON round-trips.
+  const kids = n.children;
+  const nc = n.__ugc;
+  if (nc && nc.kids === kids) return nc.geo;
+  const remember = geo => {
+    try { Object.defineProperty(n, '__ugc', { value: { kids, geo }, enumerable: false, writable: true, configurable: true }); } catch { /* frozen — skip */ }
+    return geo;
+  };
   const key = structKey(n);
   let hit = ucache.get(key);
-  if (hit) return hit;
+  if (hit) return remember(hit);
   const mk = c => new Brush(childGeometry(c));
   const pos = n.children.filter(c => !c.negated), neg = n.children.filter(c => c.negated);
   let geo;
@@ -125,7 +135,7 @@ export function unionGeo(n) {
   if (!geo.boundingBox || geo.boundingBox.isEmpty()) geo.boundingBox = new THREE.Box3(new THREE.Vector3(), new THREE.Vector3());
   if (ucache.size > 150) ucache.clear();
   ucache.set(key, geo);
-  return geo;
+  return remember(geo);
 }
 
 // local-space bounding box of a node

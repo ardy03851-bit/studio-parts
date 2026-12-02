@@ -1,4 +1,6 @@
 // Custom iPad-first Roblox Studio-style transform gizmo (move / rotate / scale) rendered on top of the scene.
+// Handles are fully animated: hover pop, drag-focus dim/brighten, snap pulse, and a staggered
+// spring pop-in whenever the gizmo appears or the active tool changes.
 import * as THREE from 'three';
 
 export const AXIS_COLORS = [0xf0543c, 0x58d26b, 0x3f8cff];
@@ -17,6 +19,9 @@ function orientAxis(obj, i, sign = 1) { // object built along +Y -> point along 
   else if (i === 2) obj.rotation.x = sign > 0 ? Math.PI / 2 : -Math.PI / 2;
 }
 
+// Overshooting ease for a springy, tactile pop-in
+const easeOutBack = t => { const c1 = 1.70158, c3 = c1 + 1, p = t - 1; return 1 + c3 * p * p * p + c1 * p * p; };
+
 export function createGizmo() {
   const root = new THREE.Group();
   const groups = { move: new THREE.Group(), rotate: new THREE.Group(), scale: new THREE.Group() };
@@ -25,12 +30,25 @@ export function createGizmo() {
   let style = 'studio'; // 'studio' (bidirectional handles outside bounds) | 'compact' (3 arrows at pivot)
   let touchPad = 1.25;
 
+  // ----- animation state -----
+  let hovered = null;        // handle under the mouse pointer
+  let active = null;         // handle currently being dragged
+  let focusAnim = 0;         // global 0..1 "something is being dragged" (drives dimming)
+  let curTool = null;        // last tool shown (for switch pop-in)
+  let switchT0 = -1;         // performance.now() when the pop-in started
+  let tPrev = performance.now();
+  const tmpColor = new THREE.Color();
+
   function handle(group, kind, axis, sign, visuals, hitMesh, baseOp = 1) {
     const h = {
       kind, axis, sign, node: new THREE.Group(), visuals: [], hit: hitMesh,
       baseOp, group, baseColor: axis >= 0 ? AXIS_COLORS[axis] : 0xffffff,
       brightColor: axis >= 0 ? AXIS_BRIGHT[axis] : 0xffffff,
+      idx: all.length,
+      a: { hover: 0, act: 0, pulse: 0 }, // animated 0..1 factors
     };
+    h.cBase = new THREE.Color(h.baseColor);
+    h.cBright = new THREE.Color(h.brightColor);
     visuals.forEach(v => {
       v.renderOrder = 10;
       v.traverse(o => {
@@ -196,11 +214,85 @@ export function createGizmo() {
     arcGroup.add(arcMesh, arcLine);
   }
 
+  /* ============================== handle animation ============================== */
+  // Applies the current animated factors (hover / active / pulse / pop-in) to one handle's
+  // scale, opacity, and color. Driven by tick(), which only calls this while something moves.
+  function applyVisual(h, now) {
+    const a = h.a;
+    const focusOn = focusAnim > 0.001;
+    const pulseB = a.pulse > 0 ? Math.sin(Math.min(1, a.pulse) * Math.PI) : 0;
+
+    // Staggered spring pop-in on tool switch / re-appear
+    let pop = 1;
+    if (switchT0 >= 0) {
+      const t = (now - switchT0 - (h.idx % 7) * 26) / 300;
+      pop = t <= 0 ? 0.001 : t >= 1 ? 1 : easeOutBack(t);
+    }
+    h.node.scale.setScalar(pop * (1 + 0.12 * a.hover + 0.05 * a.act + 0.17 * pulseB));
+
+    for (const v of h.visuals) {
+      v.traverse(o => {
+        const m = o.material; if (!m) return;
+        const bOp = m.userData.baseOp !== undefined ? m.userData.baseOp : h.baseOp;
+        const bHex = m.userData.baseHex !== undefined ? m.userData.baseHex : h.baseColor;
+        let op = Math.min(1, bOp + 0.18 * a.hover + 0.3 * a.act * focusAnim + 0.3 * pulseB);
+        if (focusOn) {
+          // Softly dim every non-active handle while something is being dragged
+          const dim = focusAnim * (1 - a.act);
+          const dimOp = Math.min(0.16, bOp * 0.22);
+          op = op * (1 - dim) + dimOp * dim;
+        }
+        m.opacity = op;
+        if (m.color && bHex === h.baseColor && h.axis >= 0) {
+          const gl = Math.max(a.act, a.hover * 0.7, pulseB * 0.9);
+          if (gl > 0.002) { tmpColor.copy(h.cBase).lerp(h.cBright, Math.min(1, gl)); m.color.copy(tmpColor); }
+          else m.color.copy(h.cBase);
+        }
+      });
+    }
+  }
+
+  // Advance all animations. Returns true while the gizmo still needs more frames.
+  // Visuals are re-applied to every handle each tick — cheap (~25 handles), and it keeps
+  // materials in sync the instant focus starts/stops even for handles that aren't moving.
+  function tick(now) {
+    const dt = Math.min(0.05, Math.max(0.0005, (now - tPrev) / 1000));
+    tPrev = now;
+    let moving = false;
+    const kH = 1 - Math.exp(-dt * 20);  // hover responds fast
+    const kA = 1 - Math.exp(-dt * 13);  // drag focus glides
+    const fT = active ? 1 : 0;
+    const fPrev = focusAnim;
+    if (Math.abs(fT - focusAnim) > 1e-3) { focusAnim += (fT - focusAnim) * kA; moving = true; }
+    else focusAnim = fT;
+    const fMoving = Math.abs(fT - fPrev) > 1e-4; // global dim/brighten in flight this tick
+    for (const h of all) {
+      const a = h.a;
+      const tH = (!active && hovered === h && h.node.visible) ? 1 : 0;
+      const tA = active === h ? 1 : 0;
+      const dH = tH - a.hover, dA = tA - a.act;
+      const ownMoving = Math.abs(dH) > 1e-3 || Math.abs(dA) > 1e-3 || a.pulse > 0 || switchT0 >= 0;
+      if (ownMoving) {
+        a.hover += dH * kH; a.act += dA * kA;
+        if (Math.abs(tH - a.hover) <= 1e-3) a.hover = tH;
+        if (Math.abs(tA - a.act) <= 1e-3) a.act = tA;
+        if (a.pulse > 0) a.pulse = Math.max(0, a.pulse - dt * 2.8);
+        moving = true;
+      }
+      if (ownMoving || fMoving) applyVisual(h, now); // idle gizmo costs zero material writes
+    }
+    if (switchT0 >= 0 && now - switchT0 > 300 + 6 * 26 + 90) switchT0 = -1;
+    return moving;
+  }
+
   return {
     root, groups, all, AXES,
     show(tool) {
+      if (tool !== curTool) { curTool = tool; switchT0 = performance.now(); }
       for (const t in groups) groups[t].visible = t === tool;
     },
+    // Trigger the springy pop-in (used when the gizmo appears over a new selection)
+    appear() { switchT0 = performance.now(); },
     setStyle(st) {
       style = st === 'compact' ? 'compact' : 'studio';
     },
@@ -214,34 +306,16 @@ export function createGizmo() {
       rebuildHitCache();
       return hitsByTool[tool] || [];
     },
-    // While dragging, highlight active handle and dim others so spatial context stays readable
-    focus(active) {
-      all.forEach(x => {
-        const isActive = !active || x === active;
-        if (x.kind === 'axis' && style === 'compact' && x.sign < 0) {
-          x.node.visible = false;
-          return;
-        }
-        x.node.visible = true;
-        x.visuals.forEach(v => {
-          v.traverse(o => {
-            if (!o.material) return;
-            const bOp = o.userData.baseOp !== undefined ? o.userData.baseOp : x.baseOp;
-            const bHex = o.userData.baseHex !== undefined ? o.userData.baseHex : x.baseColor;
-            if (!active) {
-              o.material.opacity = bOp;
-              if (o.material.color) o.material.color.setHex(bHex);
-            } else if (isActive) {
-              o.material.opacity = Math.min(1, bOp + 0.3);
-              if (x.axis >= 0 && o.material.color && bHex === x.baseColor) o.material.color.setHex(x.brightColor);
-            } else {
-              o.material.opacity = Math.min(0.16, bOp * 0.22);
-            }
-          });
-        });
-      });
-      if (!active) setAngleArc(-1, 0, 0);
+    // While dragging, animate the active handle bright & the others softly dimmed
+    focus(h) {
+      active = h || null;
+      if (active) hovered = null;
+      else setAngleArc(-1, 0, 0);
     },
+    setHover(h) { if (!active) hovered = h || null; },
+    // Quick tactile "boing" — fired on grab and whenever a smart snap engages
+    pulse(h) { if (h) h.a.pulse = 1; },
+    tick,
     placeMove(extents, s, camQuat) {
       // extents = half-size [hx, hy, hz] along gizmo axes in world units, s = gizmo scale
       all.forEach(h => {

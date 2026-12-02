@@ -8,7 +8,7 @@ import { createGizmo } from './gizmo.js';
 import {
   snapAxisMove, snapPlaneMove, snapScaleFace, computeFaceConnect, dropToSurface,
   alignNodes, stackNodes, distributeNodes, mirrorNodes, buildLinearArray, buildRadialArray,
-  createSnapVisuals,
+  createSnapVisuals, invalidateBoxCache,
 } from './snap.js';
 import { createViewCube } from './viewcube.js';
 
@@ -38,6 +38,7 @@ let multi = false, fineOn = false, symScale = false, propScale = false;
 let connectSource = null; // { nodeId, worldPoint, worldNormal, localNormal }
 let explorerFilter = '';
 let settingsTab = 'smart';
+let clipboard = []; // copy/cut/paste buffer (deep-cloned nodes)
 
 const byId = id => doc.nodes.find(n => n.id === id);
 const selNodes = () => sel.map(byId).filter(Boolean);
@@ -71,6 +72,9 @@ const IC = {
   undo: '<path d="M9 6L4 11l5 5M4 11h9.5a5 5 0 0 1 0 10H10"/>',
   redo: '<path d="M15 6l5 5-5 5M20 11h-9.5a5 5 0 0 0 0 10H14"/>',
   dup: '<rect x="8" y="8" width="12" height="12" rx="1"/><path d="M16 8V4H4v12h4"/>',
+  paste: '<rect x="5.5" y="4.5" width="13" height="16.5" rx="2"/><path d="M9 2.9h6v3.2H9z"/><path d="M9 12h6M9 15.4h6M9 18.8h3.4"/>',
+  cut: '<circle cx="6.5" cy="17.8" r="2.4"/><circle cx="17.5" cy="17.8" r="2.4"/><path d="M8.3 16.1L18 4.2M15.7 16.1L6 4.2"/>',
+  help: '<circle cx="12" cy="12" r="9"/><path d="M9.3 9.3a2.8 2.8 0 0 1 5.4 1c0 1.9-2.7 2.2-2.7 4.1"/><circle cx="12" cy="17.5" r=".75" fill="currentColor" stroke="none"/>',
   del: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>',
   file: '<path d="M6 3h8l5 5v13H6zM14 3v5h5"/>',
   export: '<path d="M12 15V3M7 8l5-5 5 5M5 14v7h14v-7"/>',
@@ -239,6 +243,7 @@ const objs = new Map(); // id -> { mesh, outline, key }
 function nodeVisualKey(n) { return n.type === 'part' ? 'p' + n.shape : 'u' + structKey(n); }
 
 function syncScene() {
+  invalidateBoxCache(); // static target boxes changed (add/remove/commit/undo/redo)
   const live = new Set();
   for (const n of doc.nodes) {
     live.add(n.id);
@@ -340,15 +345,21 @@ function selectionHalfExtentsInGizmo(ns) {
 function updateGizmo() {
   const ns = selNodes().filter(n => !n.hidden);
   if (!ns.length || tool === 'select' || tool === 'connect' || ns.every(n => n.locked)) {
-    gizmo.root.visible = false; return;
+    gizmo.root.visible = false; gizmoVisPrev = false; return;
   }
   gizmo.setStyle(settings.gizmoStyle);
   gizmo.setTouchPadding(settings.touchPad);
+  const wasHidden = !gizmoVisPrev;
   gizmo.root.visible = true; gizmo.show(tool);
+  if (wasHidden) gizmo.appear(); // springy pop-in when the gizmo appears over a new selection
   const pos = pivotPoint();
   gizmo.root.position.copy(pos);
   gizmo.root.quaternion.copy(gizmoQuat());
-  const s = Math.max(0.0001, cam.position.distanceTo(pos) * 0.125 * settings.handle);
+  // Smoothly damped handle scale — glides instead of snapping when zooming or resizing handles
+  const sTarget = Math.max(0.0001, cam.position.distanceTo(pos) * 0.125 * settings.handle);
+  if (wasHidden || gizmoSm <= 0) gizmoSm = sTarget;
+  else gizmoSm += (sTarget - gizmoSm) * 0.35;
+  const s = gizmoSm;
   gizmo.root.scale.setScalar(s);
   if (tool === 'move') {
     gizmo.placeMove(selectionHalfExtentsInGizmo(ns), s, cam.quaternion);
@@ -358,13 +369,16 @@ function updateGizmo() {
     if (ok) gizmo.placeScale(ns[0].size, s);
   }
   gizmo.root.updateMatrixWorld(true);
+  gizmoVisPrev = true;
 }
 function gizmoActive() { return gizmo.root.visible && gizmo.groups[tool] && gizmo.groups[tool].visible; }
 
 /* ============================== render loop ============================== */
+let gizmoSm = 0, gizmoVisPrev = false; // damped gizmo handle scale (set in updateGizmo)
 function frame() {
   requestAnimationFrame(frame);
   if (refreshPending) { refreshPending = false; refreshProps(); }
+  if (gizmo.root.visible && gizmo.tick(performance.now())) dirty = true; // keep animating handle springs
   if (camAnim) {
     const t = Math.min(1, (performance.now() - camAnim.t0) / camAnim.duration);
     const e = 1 - Math.pow(1 - t, 3);
@@ -473,8 +487,12 @@ let mode = null, down = null, drag = null, two = null;
 let longPressT = 0;
 let lastTap = { t: 0, x: 0, y: 0, id: null };
 let gestureState = { maxCount: 0, startTime: 0, moved: false, origins: new Map() };
+let mq = null; // marquee box-select state { x0, y0, rect }
+const marqueeEl = $('#marquee');
+const _mqv = new THREE.Vector3();
 
 function cancelLongPress() { if (longPressT) { clearTimeout(longPressT); longPressT = 0; } }
+function setCanvasCursor(c) { if (canvas.style.cursor !== c) canvas.style.cursor = c; }
 
 canvas.addEventListener('contextmenu', e => {
   e.preventDefault();
@@ -520,6 +538,18 @@ canvas.addEventListener('pointerdown', e => {
   down.id = down.hit ? down.hit.id : null;
   mode = 'pending';
 
+  // Mouse marquee box-select (Studio-style) while the Select tool is active
+  if (tool === 'select' && !down.hit && e.pointerType === 'mouse' && e.button === 0) {
+    mode = 'marquee';
+    mq = { x0: e.clientX, y0: e.clientY, rect: canvas.getBoundingClientRect() };
+    marqueeEl.hidden = false;
+    marqueeEl.style.left = (e.clientX - mq.rect.left) + 'px';
+    marqueeEl.style.top = (e.clientY - mq.rect.top) + 'px';
+    marqueeEl.style.width = '0px'; marqueeEl.style.height = '0px';
+    setCanvasCursor('crosshair');
+    return;
+  }
+
   // Long-press quick menu for iPad touch ergonomics
   if (settings.longPressMenu && tool !== 'connect' && e.pointerType !== 'mouse') {
     const cx = e.clientX, cy = e.clientY, hitId = down.id;
@@ -536,13 +566,30 @@ canvas.addEventListener('pointerdown', e => {
 });
 
 canvas.addEventListener('pointermove', e => {
-  const p = ptrs.get(e.pointerId); if (!p) return;
+  const p = ptrs.get(e.pointerId);
+  if (!p) {
+    // Idle mouse hover: animate gizmo handle highlights + cursor feedback
+    if (mode === null && e.pointerType === 'mouse' && e.buttons === 0) {
+      setRay(e.clientX, e.clientY);
+      const hv = pickHandle();
+      gizmo.setHover(hv);
+      setCanvasCursor(hv ? 'grab' : '');
+    }
+    return;
+  }
   const dx = e.clientX - p.x, dy = e.clientY - p.y; p.x = e.clientX; p.y = e.clientY;
   const orig = gestureState.origins.get(e.pointerId);
   if (orig && Math.hypot(e.clientX - orig.x, e.clientY - orig.y) > 12) gestureState.moved = true;
 
   if (mode === 'menu') return;
   if (mode === 'gizmo' || mode === 'objmove') { updateDrag(e); return; }
+  if (mode === 'marquee' && mq) {
+    const x = Math.min(mq.x0, e.clientX) - mq.rect.left, y = Math.min(mq.y0, e.clientY) - mq.rect.top;
+    marqueeEl.style.left = x + 'px'; marqueeEl.style.top = y + 'px';
+    marqueeEl.style.width = Math.abs(e.clientX - mq.x0) + 'px';
+    marqueeEl.style.height = Math.abs(e.clientY - mq.y0) + 'px';
+    return;
+  }
   if (mode === 'two' && ptrs.size >= 2) {
     const [a, b] = [...ptrs.values()];
     const cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2, d = Math.hypot(a.x - b.x, a.y - b.y);
@@ -572,6 +619,13 @@ function endPointer(e, cancel) {
   if (!ptrs.has(e.pointerId)) return;
   ptrs.delete(e.pointerId);
   if (mode === 'gizmo' || mode === 'objmove') { endDrag(); mode = null; return; }
+  if (mode === 'marquee') {
+    marqueeEl.hidden = true;
+    setCanvasCursor('');
+    if (!cancel && mq) finishMarquee(e);
+    mq = null; mode = null; down = null; two = null;
+    return;
+  }
   if (mode === 'menu') { if (ptrs.size === 0) { mode = null; down = null; } return; }
 
   // Multi-finger quick tap Undo / Redo (Procreate / iPad ergonomics!)
@@ -612,6 +666,36 @@ canvas.addEventListener('wheel', e => {
   else zoomBy(Math.exp(e.deltaY * 0.0012));
 }, { passive: false });
 ['gesturestart', 'gesturechange', 'gestureend', 'dblclick'].forEach(t => document.addEventListener(t, e => e.preventDefault()));
+
+/* ---- marquee box-select (mouse, Select tool): pick everything inside the screen rect ---- */
+function finishMarquee(e) {
+  const r = mq.rect;
+  const x1 = Math.min(mq.x0, e.clientX), x2 = Math.max(mq.x0, e.clientX);
+  const y1 = Math.min(mq.y0, e.clientY), y2 = Math.max(mq.y0, e.clientY);
+  if (x2 - x1 < 6 && y2 - y1 < 6) { // tiny drag = plain click on empty space
+    if (!multi && !e.shiftKey) setSel([]);
+    return;
+  }
+  const ids = [];
+  for (const n of doc.nodes) {
+    if (n.hidden) continue;
+    const b = worldBox(n);
+    if (b.isEmpty()) continue;
+    // Skip nodes entirely behind the camera
+    const c = b.getCenter(new THREE.Vector3());
+    if (c.clone().project(cam).z > 1) continue;
+    let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+    for (const px of [b.min.x, b.max.x]) for (const py of [b.min.y, b.max.y]) for (const pz of [b.min.z, b.max.z]) {
+      _mqv.set(px, py, pz).project(cam);
+      const sx = (_mqv.x * 0.5 + 0.5) * r.width + r.left;
+      const sy = (-_mqv.y * 0.5 + 0.5) * r.height + r.top;
+      if (sx < minx) minx = sx; if (sx > maxx) maxx = sx;
+      if (sy < miny) miny = sy; if (sy > maxy) maxy = sy;
+    }
+    if (maxx >= x1 && minx <= x2 && maxy >= y1 && miny <= y2) ids.push(n.id);
+  }
+  setSel(multi || e.shiftKey ? [...new Set([...sel, ...ids])] : ids);
+}
 
 /* ============================== 2-Tap Precision Face Connect ============================== */
 function handleConnectTap(hit) {
@@ -671,7 +755,7 @@ function beginGizmo(h, ray, e) {
   const E = axesWorld(), O = pivotPoint();
   const start = ns.map(n => ({ pos: n.pos.slice(), q: n.q.slice(), size: n.size ? n.size.slice() : null }));
   const startPos = start.map(s => s.pos);
-  drag = { type: 'gizmo', h, E, O, ns, start, startPos, changed: false, total: 0, startScreen: { x: e.clientX, y: e.clientY } };
+  drag = { type: 'gizmo', h, E, O, ns, start, startPos, changed: false, total: 0, lastSnapTag: '', startScreen: { x: e.clientX, y: e.clientY } };
 
   if (h.kind === 'axis') {
     drag.dir = E[h.axis].clone().multiplyScalar(h.sign);
@@ -707,7 +791,7 @@ function beginGizmo(h, ray, e) {
   if ((drag.t0 === null && (h.kind === 'axis' || h.kind === 'face')) || ((h.kind === 'plane' || h.kind === 'center') && !drag.p0)) {
     drag = null; return;
   }
-  mode = 'gizmo'; gizmo.focus(h); invalidate();
+  mode = 'gizmo'; gizmo.focus(h); gizmo.pulse(h); setCanvasCursor('grabbing'); invalidate();
 }
 
 function projectToScreen(worldPt) {
@@ -735,7 +819,7 @@ function beginObjMove(e) {
   const fp = pickFreeMovePlane();
   const p0 = planePoint(ray, fp.normal, O); if (!p0) { mode = null; return; }
   const start = ns.map(n => ({ pos: n.pos.slice() }));
-  drag = { type: 'obj', O, p0, planeNormal: fp.normal, u: fp.u, v: fp.v, lu: fp.lu, lv: fp.lv, ns, start, startPos: start.map(s => s.pos), changed: false };
+  drag = { type: 'obj', O, p0, planeNormal: fp.normal, u: fp.u, v: fp.v, lu: fp.lu, lv: fp.lv, ns, start, startPos: start.map(s => s.pos), changed: false, lastSnapTag: '' };
   mode = 'objmove';
 }
 
@@ -843,6 +927,9 @@ function updateDrag(e) {
     drag.changed = Math.abs(actualDeltaSize) > 1e-6;
   }
 
+  // Tactile pulse the moment a smart snap engages
+  if (snapTag && snapTag !== drag.lastSnapTag) gizmo.pulse(drag.h);
+  drag.lastSnapTag = snapTag || '';
   showHud(hud, snapTag); updateTransforms(); invalidate(); refreshPending = true;
 }
 const EPS_S = 1e-4;
@@ -852,6 +939,7 @@ function endDrag() {
   gizmo.focus(null);
   snapVis.clearGuides();
   hideHud();
+  setCanvasCursor('');
   if (ch) commit(); else invalidate();
 }
 
@@ -887,6 +975,36 @@ function deleteSel() {
   doc.nodes = doc.nodes.filter(n => !ids.has(n.id));
   sel = sel.filter(id => !ids.has(id));
   commit();
+  toast(`${unlocked.length} part${unlocked.length > 1 ? 's' : ''} deleted`, { action: { label: 'Undo', fn: undo } });
+}
+
+/* ---- copy / cut / paste ---- */
+function copySel(quiet = false) {
+  const ns = selNodes();
+  if (!ns.length) { if (!quiet) toast('Nothing selected to copy'); return false; }
+  clipboard = ns.map(n => cloneNode(n));
+  if (!quiet) toast(`Copied ${ns.length} part${ns.length > 1 ? 's' : ''} — paste with Ctrl/⌘ + V`);
+  return true;
+}
+function cutSel() { if (copySel(true)) deleteSel(); }
+let lastPasteT = 0, pasteStack = 0;
+function pasteSel() {
+  if (!clipboard.length) return toast('Clipboard is empty — select parts and press Ctrl/⌘ + C');
+  const copies = clipboard.map(n => cloneNode(n)); // fresh ids on every paste
+  const now = performance.now();
+  pasteStack = now - lastPasteT < 1600 ? pasteStack + 1 : 0; // repeated pastes fan out in a row
+  lastPasteT = now;
+  const src = selectionWorldBox(copies);
+  const sz = src.getSize(new THREE.Vector3());
+  const ctr = src.getCenter(new THREE.Vector3());
+  const st = settings.moveStep > 0 ? settings.moveStep : 0.5;
+  const dx = Math.round(orbit.target.x / st) * st - ctr.x + (sz.x + 1) * pasteStack;
+  const dz = Math.round(orbit.target.z / st) * st - ctr.z;
+  copies.forEach(n => { n.pos = clean([n.pos[0] + dx, n.pos[1], n.pos[2] + dz]); });
+  doc.nodes.push(...copies);
+  sel = copies.map(n => n.id);
+  commit();
+  toast(`Pasted ${copies.length} part${copies.length > 1 ? 's' : ''} at view center`);
 }
 
 function duplicateSel(modeOverride = null) {
@@ -1011,19 +1129,68 @@ function nudge(axis, dir) {
   updateTransforms(); invalidate(); refreshPending = true;
 }
 
+/* ---- arrow-key nudge: move the selection relative to the current camera view ---- */
+let nudgeCommitT = 0;
+function nudgeAtView(key, fine) {
+  const ns = selNodes().filter(n => !n.locked); if (!ns.length) return;
+  const st = (settings.moveStep > 0 ? settings.moveStep : 0.5) * (fine ? settings.fine : 1);
+  const dir = new THREE.Vector3();
+  if (key === 'arrowright') dir.setFromMatrixColumn(cam.matrixWorld, 0);
+  else if (key === 'arrowleft') dir.setFromMatrixColumn(cam.matrixWorld, 0).negate();
+  else if (key === 'arrowup') dir.setFromMatrixColumn(cam.matrixWorld, 2).negate(); // camera forward
+  else dir.setFromMatrixColumn(cam.matrixWorld, 2);
+  dir.y = 0;
+  if (dir.lengthSq() < 1e-8) return; // looking straight down — no horizontal basis
+  dir.normalize().multiplyScalar(st);
+  ns.forEach(n => { n.pos = clean([n.pos[0] + dir.x, n.pos[1], n.pos[2] + dir.z]); });
+  updateTransforms(); invalidate(); refreshPending = true;
+  const fx = fmt(dir.x), fz = fmt(dir.z);
+  showHud(`Nudge  X ${dir.x >= 0 ? '+' : '−'}${fx}   Z ${dir.z >= 0 ? '+' : '−'}${fz}${fine ? '  · Fine' : ''}`);
+  clearTimeout(nudgeCommitT); // batch rapid key presses into one history entry
+  nudgeCommitT = setTimeout(() => commit(), 450);
+}
+
 /* ============================== UI helpers ============================== */
 let toastT = 0;
-function toast(msg) { const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, 2400); }
-let hudT = 0;
+function toast(msg, opts = {}) {
+  const t = $('#toast');
+  t.innerHTML = '';
+  const s = el('<span></span>'); s.textContent = msg; t.appendChild(s);
+  const act = opts.action;
+  t.classList.toggle('has-act', !!act);
+  if (act) {
+    const b = el(`<button class="tact">${esc(act.label)}</button>`);
+    b.onclick = () => { t.hidden = true; clearTimeout(toastT); act.fn(); };
+    t.appendChild(b);
+  }
+  t.hidden = false;
+  clearTimeout(toastT);
+  toastT = setTimeout(() => { t.hidden = true; }, act ? 4600 : 2400);
+}
+let hudT = 0, hudTxt = null, hudSnap = null;
 function showHud(s, snapTag = '') {
   const h = $('#hud');
-  h.innerHTML = `<span>${esc(s)}</span>${snapTag ? `<span class="hsnap">⚡ ${esc(snapTag)}</span>` : ''}`;
-  h.classList.toggle('snapped', !!snapTag);
+  if (!hudTxt) { // build once, then only touch textContent — drag calls this ~60x/s
+    h.innerHTML = '<span class="htxt"></span><span class="hsnap" hidden></span>';
+    hudTxt = h.children[0]; hudSnap = h.children[1];
+  }
+  if (hudTxt.textContent !== s) hudTxt.textContent = s;
+  const wasSnapped = h.classList.contains('snapped');
+  if (snapTag) {
+    const tag = '⚡ ' + snapTag;
+    if (hudSnap.textContent !== tag) hudSnap.textContent = tag;
+    hudSnap.hidden = false;
+    h.classList.add('snapped');
+    if (!wasSnapped) { h.classList.remove('pop'); void h.offsetWidth; h.classList.add('pop'); }
+  } else {
+    hudSnap.hidden = true;
+    h.classList.remove('snapped');
+  }
   h.hidden = false;
   clearTimeout(hudT);
   hudT = setTimeout(() => { if (!drag) h.hidden = true; }, 1400);
 }
-function hideHud() { $('#hud').hidden = true; }
+function hideHud() { $('#hud').hidden = true; if (hudSnap) hudSnap.hidden = true; }
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 
 const pop = $('#pop');
@@ -1088,7 +1255,7 @@ function renderTopbar() {
   topbar.appendChild(el('<div class="grow"></div>'));
 
   const qbtn = (id, ic, label, fn, opts = {}) => {
-    const b = el(`<button class="qbtn ${opts.cls || ''}" data-qid="${id}" title="${label || id}">${ic ? icon(ic) : ''}${opts.dot ? '<span class="dot"></span>' : ''}${label ? `<span class="qlbl">${label}</span>` : ''}</button>`);
+    const b = el(`<button class="qbtn ${opts.cls || ''}" data-qid="${id}" title="${opts.tip || label || id}">${ic ? icon(ic) : ''}${opts.dot ? '<span class="dot"></span>' : ''}${label ? `<span class="qlbl">${label}</span>` : ''}</button>`);
     b.onclick = () => fn(b);
     if (opts.disabled) b.setAttribute('disabled', '');
     topbar.appendChild(b);
@@ -1103,6 +1270,7 @@ function renderTopbar() {
   topbar.appendChild(el('<div class="tb-sep"></div>'));
   qbtn('settings', 'settings', '', () => openSettings('smart'));
   qbtn('panel', 'panel', '', () => { settings.panel = !settings.panel; saveSettings(); refreshUI(); }, { cls: settings.panel ? 'on' : '' });
+  qbtn('help', 'help', '', openHelp, { tip: 'Controls & Shortcuts  (?)' });
   qbtn('export', 'export', 'Export', copyScript, { cls: 'pri' });
 }
 
@@ -1153,6 +1321,7 @@ function renderRibbon() {
     sep();
     group('Edit', [
       { id: 'dup', ic: 'dup', label: 'Duplicate', disabled: !hasSel, fn: () => duplicateSel() },
+      ...(clipboard.length ? [{ id: 'paste', ic: 'paste', label: 'Paste', fn: pasteSel }] : []),
       { id: 'del', ic: 'del', label: 'Delete', disabled: !hasSel, fn: deleteSel },
       { id: 'lock', ic: p && p.locked ? 'lock' : 'unlock', label: p && p.locked ? 'Locked' : 'Lock', cls: p && p.locked ? 'warn-on' : '', disabled: !hasSel, fn: doLockToggle },
     ]);
@@ -1327,6 +1496,10 @@ function openQuickContextMenu(x, y) {
       const b = el(`<button class="pi">${icon(s)}<span>Add ${SHAPES[s].label}</span></button>`);
       b.onclick = () => { closePop(); addPart(s); }; w.appendChild(b);
     });
+    if (clipboard.length) {
+      const pb = el(`<button class="pi">${icon('paste')}<span>Paste at View Center</span></button>`);
+      pb.onclick = () => { closePop(); pasteSel(); }; w.appendChild(pb);
+    }
     const f = el(`<button class="pi hr">${icon('focus')}<span>Frame All Parts</span></button>`);
     f.onclick = () => { closePop(); focusOn([]); }; w.appendChild(f);
   } else {
@@ -1337,6 +1510,8 @@ function openQuickContextMenu(x, y) {
       ['drop', 'Drop Flush to Surface', doDrop],
       ['dup', 'Duplicate Flush (+X)', () => duplicateSel('flush')],
       ['dup', 'Duplicate In Place', () => duplicateSel('inplace')],
+      ['dup', 'Copy to Clipboard', () => copySel()],
+      ...(clipboard.length ? [['paste', 'Paste at View Center', pasteSel]] : []),
       ...(ns.length >= 2 ? [['align', 'Align / Stack…', () => openAlignMenu({ x, y })]] : []),
       ['mirror', 'Mirror / Symmetry…', () => openMirrorMenu({ x, y })],
       ['array', 'Smart Array…', openArrayModal],
@@ -1370,6 +1545,40 @@ function openFileMenu(anchor) {
     b.onclick = () => { closePop(); fn(); }; w.appendChild(b);
   });
   openPop(anchor, w);
+}
+
+/* ============================== HELP & SHORTCUTS ============================== */
+function openHelp() {
+  const w = el('<div class="help"></div>');
+  const sec = t => w.appendChild(el(`<div class="hsec">${t}</div>`));
+  const row = (l, d) => w.appendChild(el(`<div class="hrow"><span class="hk">${l}</span><span class="hd">${d}</span></div>`));
+  sec('Touch — iPad');
+  row('One finger · empty space', 'Orbit camera');
+  row('Two fingers', 'Pan &amp; pinch-zoom');
+  row('Two-finger quick tap', 'Undo');
+  row('Three-finger quick tap', 'Redo');
+  row('Double-tap a part', 'Smooth camera focus');
+  row('Long-press a part', 'Quick context menu');
+  sec('Mouse');
+  row('Left-drag empty space <small>(Select tool)</small>', 'Marquee box-select');
+  row('Right-drag / Middle-drag', 'Orbit / Pan · Alt-drag also pans');
+  row('Wheel · Shift+Wheel', 'Zoom · Pan');
+  sec('Keyboard');
+  row('<kbd>1</kbd><kbd>2</kbd><kbd>3</kbd><kbd>4</kbd><kbd>5</kbd> or <kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd><kbd>R</kbd><kbd>C</kbd>', 'Select · Move · Scale · Rotate · Connect');
+  row('<kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd>', 'Nudge at view center — hold <kbd>Shift</kbd> for Fine precision');
+  row('<kbd>Ctrl/⌘</kbd>+<kbd>Z</kbd> · <kbd>Ctrl/⌘</kbd>+<kbd>Y</kbd>', 'Undo · Redo');
+  row('<kbd>Ctrl/⌘</kbd>+<kbd>C</kbd> <kbd>X</kbd> <kbd>V</kbd>', 'Copy · Cut · Paste at view center');
+  row('<kbd>Ctrl/⌘</kbd>+<kbd>D</kbd> · <kbd>Ctrl/⌘</kbd>+<kbd>A</kbd>', 'Duplicate · Select all');
+  row('<kbd>Ctrl/⌘</kbd>+<kbd>U</kbd>', 'Union selected parts');
+  row('<kbd>G</kbd> · <kbd>S</kbd> · <kbd>L</kbd> · <kbd>F</kbd>', 'Drop to surface · Smart Snap · Local/World · Focus');
+  row('<kbd>Esc</kbd>', 'Cancel Connect · Deselect · Close dialogs');
+  row('<kbd>?</kbd>', 'Open this help sheet');
+  sec('Good to know');
+  row('Gizmo handles', 'Hover to pop them, grab to drag. Handles pulse softly whenever Smart Snap engages.');
+  row('Sym / Prop', 'Symmetric &amp; Proportional scale toggles live in the dock under the Scale tool.');
+  row('ViewCube', 'Tap a face to snap the camera, drag the cube to orbit, ISO to reset.');
+  row('Explorer', 'Double-click a part name to rename it inline.');
+  openModal('Controls & Shortcuts', w);
 }
 
 /* ============================== SMART ARRAY MODAL ============================== */
@@ -1513,7 +1722,7 @@ function openSettings(tab = settingsTab) {
   const sliderRow = (parent, label, key, min, max, step, show = v => fmt(v), desc = '') => {
     const r = el(`<div class="setrow"><label><span>${label}</span><b>${show(settings[key])}</b></label><input type="range" min="${min}" max="${max}" step="${step}" value="${settings[key]}">${desc ? `<div class="desc">${desc}</div>` : ''}</div>`);
     const i = $('input', r), b = $('b', r);
-    i.oninput = () => { settings[key] = +i.value; b.textContent = show(settings[key]); saveSettings(); renderDock(); invalidate(); };
+    i.oninput = () => { settings[key] = +i.value; b.textContent = show(settings[key]); saveSettings(); scheduleDock(); invalidate(); };
     parent.appendChild(r);
   };
 
@@ -1607,7 +1816,15 @@ const PRESETS = {
 };
 const KEYS = { move: 'moveStep', rotate: 'rotStep', scale: 'scaleStep' };
 
+let lastDockSig = null;
+let dockRaf = 0;
+function scheduleDock() { if (!dockRaf) dockRaf = requestAnimationFrame(() => { dockRaf = 0; renderDock(); }); }
 function renderDock() {
+  // Skip the DOM rebuild entirely when nothing the dock shows has changed
+  const sig = [tool, settings.showDock, settings.dock, KEYS[tool] ? settings[KEYS[tool]] : '', settings.space,
+    symScale, propScale, connectSource ? connectSource.nodeId : '', settings.connectMatchRotation, settings.connectAlign].join('|');
+  if (sig === lastDockSig) return;
+  lastDockSig = sig;
   if (tool === 'connect') {
     dock.hidden = false;
     dock.classList.remove('min');
@@ -1669,7 +1886,13 @@ function renderDock() {
   const chips = $('.chips', dock);
   PRESETS[tool].forEach(v => {
     const c = el(`<button class="chip ${settings[key] === v ? 'on' : ''}">${v === 0 ? 'Free' : fmt(v)}</button>`);
-    c.onclick = () => { settings[key] = v; saveSettings(); renderDock(); };
+    c.onclick = () => {
+      settings[key] = v; saveSettings(); renderDock();
+      // Pop the freshly-built active chip so the change feels tactile (query the live dock,
+      // the captured `chips` node was replaced by the re-render)
+      const nc = dock.querySelector('.chips .chip.on');
+      if (nc) { nc.classList.remove('pinged'); void nc.offsetWidth; nc.classList.add('pinged'); }
+    };
     chips.appendChild(c);
   });
   const ci = el('<input type="text" inputmode="decimal" placeholder="custom">');
@@ -1730,33 +1953,51 @@ function applySideMode() {
   else if (settings.sideMode === 'props') side.classList.add('mode-props');
 }
 
+let exShellKey = '';
 function renderExplorer() {
-  const ex = $('#explorer');
-  ex.innerHTML = `<div class="ph"><span>Explorer · ${doc.nodes.length}</span><div class="ph-acts"><button id="selall">Select All</button></div></div>`;
-  $('#selall', ex).onclick = () => setSel(doc.nodes.filter(n => !n.hidden).map(n => n.id));
-
-  if (doc.nodes.length >= 4 || explorerFilter) {
-    const sr = el('<div class="ex-search"><input type="text" placeholder="Filter parts…" autocomplete="off"></div>');
-    const inp = $('input', sr); inp.value = explorerFilter;
-    inp.oninput = () => { explorerFilter = inp.value; renderExplorerList(); };
-    ex.appendChild(sr);
+  // Only rebuild the shell (header + search box) when its shape actually changes —
+  // this keeps focus and scroll position stable while the filter is being typed into.
+  const sk = (doc.nodes.length >= 4 || explorerFilter ? 'S' : 'P') + doc.nodes.length;
+  if (sk !== exShellKey || !$('#list')) {
+    exShellKey = sk;
+    const ex = $('#explorer');
+    ex.innerHTML = `<div class="ph"><span>Explorer · ${doc.nodes.length}</span><div class="ph-acts"><button id="selall">Select All</button></div></div>`;
+    $('#selall', ex).onclick = () => setSel(doc.nodes.filter(n => !n.hidden).map(n => n.id));
+    if (doc.nodes.length >= 4 || explorerFilter) {
+      const sr = el('<div class="ex-search"><input type="text" placeholder="Filter parts…" autocomplete="off"></div>');
+      const inp = $('input', sr); inp.value = explorerFilter;
+      inp.oninput = () => { explorerFilter = inp.value; renderExplorerList(); };
+      ex.appendChild(sr);
+    }
+    ex.appendChild(el('<div id="list"></div>'));
   }
-  const list = el('<div id="list"></div>');
-  ex.appendChild(list);
   renderExplorerList();
 }
 
+let exListKey = '';
 function renderExplorerList() {
   const list = $('#list'); if (!list) return;
-  list.innerHTML = '';
-  if (!doc.nodes.length) {
-    list.innerHTML = '<div class="empty">Empty Workspace.<br>Tap <b>Part</b> in the ribbon or long-press the canvas to insert your first shape.</div>';
-    return;
-  }
   const q = explorerFilter.trim().toLowerCase();
   const filtered = q ? doc.nodes.filter(n => (n.name || n.shape || '').toLowerCase().includes(q)) : doc.nodes;
+  const listKey = q + '#' + doc.nodes.map(n =>
+    n.id + (n.name || n.shape || '') + (n.hidden ? 'h' : '') + (n.locked ? 'l' : '') + (n.negated ? 'g' : '') + (n.color || '') +
+    (n.type === 'union' ? 'u' + n.children.length : 'p')).join(',');
+
+  // Selection-only change: update row highlights in place instead of rebuilding the DOM
+  if (listKey === exListKey && filtered.length && list.childElementCount === filtered.length) {
+    for (const r of list.children) {
+      const id = r.dataset.id;
+      r.classList.toggle('sel', sel.includes(id));
+      r.classList.toggle('prim', sel[0] === id && sel.length > 1);
+    }
+    return;
+  }
+  exListKey = listKey;
+  list.innerHTML = '';
   if (!filtered.length) {
-    list.innerHTML = '<div class="empty">No parts match that filter.</div>';
+    list.innerHTML = doc.nodes.length
+      ? '<div class="empty">No parts match that filter.</div>'
+      : '<div class="empty">Empty Workspace.<br>Tap <b>Part</b> in the ribbon or long-press the canvas to insert your first shape.</div>';
     return;
   }
   filtered.forEach(n => {
@@ -1769,19 +2010,48 @@ function renderExplorerList() {
       <button class="ract ${n.locked ? 'on' : ''}" data-act="lock" title="Lock">${icon(n.locked ? 'lock' : 'unlock')}</button>
       <button class="ract ${n.hidden ? 'on' : ''}" data-act="hide" title="Visibility">${icon(n.hidden ? 'eyeOff' : 'eye')}</button>
     </div>`);
+    r.dataset.id = n.id;
     $('.nm', r).textContent = n.name || n.shape;
+    $('.nm', r).addEventListener('dblclick', e => { e.stopPropagation(); renameRow(r.dataset.id, r); });
+    // Always resolve the live node by id — rows survive selection-only refreshes, and
+    // undo/redo swaps node objects underneath them.
     r.addEventListener('click', e => {
+      const live = byId(r.dataset.id); if (!live) return;
       const act = e.target.closest('.ract');
       if (act) {
         e.stopPropagation();
-        if (act.dataset.act === 'lock') { n.locked = !n.locked; commit(); }
-        else if (act.dataset.act === 'hide') { n.hidden = !n.hidden; commit(); }
+        if (act.dataset.act === 'lock') { live.locked = !live.locked; commit(); }
+        else if (act.dataset.act === 'hide') { live.hidden = !live.hidden; commit(); }
         return;
       }
-      (multi || e.shiftKey || e.ctrlKey || e.metaKey) ? toggleSel(n.id) : setSel([n.id]);
+      (multi || e.shiftKey || e.ctrlKey || e.metaKey) ? toggleSel(live.id) : setSel([live.id]);
     });
     list.appendChild(r);
   });
+}
+
+// Double-click (or double-tap) a name in the Explorer to rename it inline
+function renameRow(id, row) {
+  const n = byId(id); if (!n) return;
+  const span = $('.nm', row); if (!span) return;
+  const inp = el('<input class="rn-input" type="text" maxlength="60" autocomplete="off" spellcheck="false">');
+  inp.value = n.name || n.shape || '';
+  span.replaceWith(inp);
+  inp.focus(); inp.select();
+  let done = false;
+  const finish = save => {
+    if (done) return; done = true;
+    const v = inp.value.trim();
+    if (save && v && v !== (n.name || n.shape)) { n.name = v; commit(); }
+    else refreshUI();
+  };
+  inp.addEventListener('keydown', ev => {
+    ev.stopPropagation();
+    if (ev.key === 'Enter') inp.blur();
+    else if (ev.key === 'Escape') { inp.value = n.name || n.shape || ''; inp.blur(); }
+  });
+  inp.addEventListener('blur', () => finish(true));
+  inp.addEventListener('pointerdown', ev => ev.stopPropagation());
 }
 
 /* ============================== PROPERTIES ============================== */
@@ -1917,10 +2187,29 @@ function applyLayoutSettings() {
   viewCube.setVisible(settings.viewCube !== false);
 }
 
+// Everything the topbar + ribbon render depends on. When the signature is unchanged we skip
+// rebuilding those DOM trees — selection taps and view toggles then cost almost nothing.
+let lastChromeSig = '';
+function chromeSig() {
+  const p = primary(); const ns = selNodes();
+  return [
+    doc.name, tool, settings.tab, settings.space, settings.smartSnap, settings.preventOverlap,
+    settings.panel, settings.grid, settings.studsFloor, settings.viewCube, settings.wireframe,
+    settings.xray, settings.showDock, settings.railSide, past.length, future.length,
+    sel.length, sel[0] || '', p ? p.color : '', p ? (p.locked ? 1 : 0) : '', p ? p.type : '',
+    ns.length, ns.some(n => n.type === 'union') ? 1 : 0,
+    ns.length && ns.every(n => n.negated) ? 1 : 0,
+    ns.length && ns.every(n => n.anchored) ? 1 : 0,
+    ns.length && ns.every(n => n.hidden) ? 1 : 0,
+    ns.length && ns.every(n => n.locked) ? 1 : 0,
+    clipboard.length,
+  ].join('|');
+}
+
 function refreshUI() {
   applyLayoutSettings();
-  renderTopbar();
-  renderRibbon();
+  const cs = chromeSig();
+  if (cs !== lastChromeSig) { lastChromeSig = cs; renderTopbar(); renderRibbon(); }
 
   const railMulti = $('#rail [data-id=multi]');
   if (railMulti) {
@@ -1956,7 +2245,12 @@ window.addEventListener('keydown', e => {
   else if (mod && k === 'd') { e.preventDefault(); duplicateSel(); }
   else if (mod && k === 'a') { e.preventDefault(); setSel(doc.nodes.filter(n => !n.hidden).map(n => n.id)); }
   else if (mod && k === 'u') { e.preventDefault(); doUnion('union'); }
+  else if (mod && k === 'c') { e.preventDefault(); copySel(); }
+  else if (mod && k === 'x') { e.preventDefault(); cutSel(); }
+  else if (mod && k === 'v') { e.preventDefault(); pasteSel(); }
   else if (k === 'delete' || k === 'backspace') deleteSel();
+  else if (k === 'arrowleft' || k === 'arrowright' || k === 'arrowup' || k === 'arrowdown') { e.preventDefault(); nudgeAtView(k, e.shiftKey); }
+  else if (k === '?') openHelp();
   else if (k === '1' || k === 'q') setTool('select');
   else if (k === '2' || k === 'w') setTool('move');
   else if (k === '3' || k === 'r') setTool('scale');
